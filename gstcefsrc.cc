@@ -55,7 +55,7 @@ GST_DEBUG_CATEGORY_STATIC (cef_console_debug);
 #define DEFAULT_SANDBOX FALSE
 #endif
 #define DEFAULT_LISTEN_FOR_JS_SIGNALS FALSE
-#define DEFAULT_UNPREMULTIPLY FALSE
+#define DEFAULT_UNPREMULTIPLY TRUE
 
 using CefStatus = enum : guint8 {
   // CEF was either unloaded successfully or not yet loaded.
