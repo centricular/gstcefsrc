@@ -57,6 +57,20 @@ GST_DEBUG_CATEGORY_STATIC (cef_console_debug);
 #define DEFAULT_LISTEN_FOR_JS_SIGNALS FALSE
 #define DEFAULT_UNPREMULTIPLY TRUE
 
+/* Chromium captures page audio a little behind what the page plays: 20 ms at
+ * first (kInitialCaptureDelay in services/audio/loopback_signal_provider.cc),
+ * and more for good whenever the page's audio comes in late. cefsrc reports
+ * that much latency by default, with AUDIO_LATENCY_HEADROOM for CEF to hand
+ * each packet over. Once a packet leaves less than half of that headroom, it
+ * raises the latency to the packet's age plus the headroom, and by at least
+ * the headroom, so that a delay creeping up doesn't recalculate the
+ * pipeline's latency for every millisecond. */
+#define AUDIO_LATENCY_HEADROOM (10 * GST_MSECOND)
+#define DEFAULT_AUDIO_LATENCY (20 * GST_MSECOND + AUDIO_LATENCY_HEADROOM)
+/* A packet this old is far behind for some other reason (a stalled process, a
+ * clock that doesn't match), and won't set the latency. */
+#define AUDIO_LATENCY_MAX (GST_SECOND)
+
 using CefStatus = enum : guint8 {
   // CEF was either unloaded successfully or not yet loaded.
   CEF_STATUS_NOT_LOADED = 0U,
@@ -134,6 +148,7 @@ enum
   PROP_CEF_CACHE_LOCATION,
   PROP_MAX_VIDEO_FRAMERATE,
   PROP_UNPREMULTIPLY,
+  PROP_AUDIO_LATENCY,
 };
 
 #define gst_cef_src_parent_class parent_class
@@ -379,6 +394,26 @@ class AudioHandler : public CefAudioHandler
 
     GST_BUFFER_PTS (buf) = gst_pts;
     GST_DEBUG_OBJECT (src, "audio pts %" G_GUINT64_FORMAT, gst_pts);
+
+    GstClockTimeDiff delay = GST_CLOCK_DIFF (capture_gst, now_gst);
+    if (delay > 0 && delay < (GstClockTimeDiff) AUDIO_LATENCY_MAX) {
+      GstClockTime latency = GST_CLOCK_TIME_NONE;
+
+      GST_OBJECT_LOCK (src);
+      if ((GstClockTime) delay + AUDIO_LATENCY_HEADROOM / 2 > src->audio_latency)
+        latency = src->audio_latency =
+            MAX ((GstClockTime) delay + AUDIO_LATENCY_HEADROOM,
+            src->audio_latency + AUDIO_LATENCY_HEADROOM);
+      GST_OBJECT_UNLOCK (src);
+
+      if (GST_CLOCK_TIME_IS_VALID (latency)) {
+        GST_INFO_OBJECT (src, "Audio packet came %" GST_TIME_FORMAT " after "
+            "its capture, raising audio latency to %" GST_TIME_FORMAT,
+            GST_TIME_ARGS (delay), GST_TIME_ARGS (latency));
+        gst_element_post_message (GST_ELEMENT (src),
+            gst_message_new_latency (GST_OBJECT (src)));
+      }
+    }
 
     g_mutex_lock (&src->queue_lock);
 
@@ -1062,6 +1097,10 @@ gst_cef_src_start(GstBaseSrc *base_src)
 
   CefRefPtr<BrowserClient> browserClient = new BrowserClient(src);
 
+  GST_OBJECT_LOCK (src);
+  src->audio_latency = src->min_audio_latency;
+  GST_OBJECT_UNLOCK (src);
+
   /* Make sure CEF is initialized before posting a task */
   g_mutex_lock (&init_lock);
   while (cef_status & ~CEF_STATUS_MASK_INITIALIZED)
@@ -1178,6 +1217,9 @@ gst_cef_src_query (GstBaseSrc * base_src, GstQuery * query)
       if (src->fps_n) {
         latency = gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
         // FIXME: latency should be the time between CEF frame generation and gst create
+        GST_OBJECT_LOCK (src);
+        latency = MAX (latency, src->audio_latency);
+        GST_OBJECT_UNLOCK (src);
         GST_DEBUG_OBJECT (src, "Reporting latency: %" GST_TIME_FORMAT, GST_TIME_ARGS (latency));
         gst_query_set_latency (query, TRUE, latency, GST_CLOCK_TIME_NONE);
       }
@@ -1355,6 +1397,11 @@ gst_cef_src_set_property (GObject * object, guint prop_id, const GValue * value,
       src->unpremultiply = g_value_get_boolean (value);
       GST_OBJECT_UNLOCK (src);
       break;
+    case PROP_AUDIO_LATENCY:
+      GST_OBJECT_LOCK (src);
+      src->min_audio_latency = g_value_get_uint64 (value);
+      GST_OBJECT_UNLOCK (src);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1401,6 +1448,11 @@ gst_cef_src_get_property (GObject * object, guint prop_id, GValue * value,
     case PROP_UNPREMULTIPLY:
       GST_OBJECT_LOCK (src);
       g_value_set_boolean (value, src->unpremultiply);
+      GST_OBJECT_UNLOCK (src);
+      break;
+    case PROP_AUDIO_LATENCY:
+      GST_OBJECT_LOCK (src);
+      g_value_set_uint64 (value, src->min_audio_latency);
       GST_OBJECT_UNLOCK (src);
       break;
     default:
@@ -1461,6 +1513,8 @@ gst_cef_src_init (GstCefSrc * src)
   g_cond_init(&src->queue_cond);
   src->queue = gst_queue_array_new (16);
   gst_queue_array_set_clear_func (src->queue, (GDestroyNotify) gst_buffer_unref);
+  src->min_audio_latency = DEFAULT_AUDIO_LATENCY;
+  src->audio_latency = DEFAULT_AUDIO_LATENCY;
 }
 
 static void
@@ -1545,6 +1599,14 @@ gst_cef_src_class_init (GstCefSrcClass * klass)
           "alpha, the usual convention for raw video. "
           "When disabled, video buffers carry premultiplied alpha",
           DEFAULT_UNPREMULTIPLY, (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_PLAYING)));
+
+  g_object_class_install_property (gobject_class, PROP_AUDIO_LATENCY,
+    g_param_spec_uint64 ("audio-latency", "Audio latency",
+          "Latency (in nanoseconds) to report for audio when starting. cefsrc "
+          "raises it whenever audio packets come later than it allows, and "
+          "posts a LATENCY message",
+          0, G_MAXUINT64, DEFAULT_AUDIO_LATENCY,
+          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY)));
 
   gst_element_class_set_static_metadata (gstelement_class,
       "Chromium Embedded Framework source", "Source/Video",

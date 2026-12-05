@@ -74,6 +74,8 @@ struct _GstCefSrc {
   GstQueueArray *queue; //TODO deprecated, revert when Ubuntu LTS uses 1.26
   gboolean flushing;
   gboolean downstream_demuxer;
+  GstClockTime min_audio_latency; //under object lock
+  GstClockTime audio_latency; //under object lock
 };
 
 struct _GstCefSrcClass {
